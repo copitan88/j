@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>🎄</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #02080a;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    #stage {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+
+  <script>
+    // === НАСТРОЙКИ ===
+    const WORD = "ты меня не забудешь";
+    const KEEP_SPACES = false;   // false — плотная хвоя без дырок; true — оставлять пробелы между словами
+    const LOOP_SEC = 15.0;
+    const DISSOLVE_START = 10.6;
+
+    // Интеграция с Telegram Mini App
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) {
+      try {
+        tg.ready();
+        tg.expand();
+        tg.setHeaderColor("#02080a");
+        tg.setBackgroundColor("#02080a");
+      } catch (_) {}
+    }
+
+    const rawChars = Array.from(KEEP_SPACES ? WORD : WORD.replace(/\s+/g, ""));
+    const WORD_CHARS = rawChars.length ? rawChars : Array.from("ёлка");
+
+    // === ПАЛИТРЫ ===
+    const PALETTE = new Array(300).fill("#ffffff");
+
+    function fillPalette(base, count, stops) {
+      for (let i = 0; i < count; i++) {
+        const s = count > 1 ? i / (count - 1) : 1;
+        let a = stops[0], b = stops[stops.length - 1];
+        for (let k = 0; k < stops.length - 1; k++) {
+          if (s >= stops[k][0] && s <= stops[k + 1][0]) {
+            a = stops[k];
+            b = stops[k + 1];
+            break;
+          }
+        }
+        const span = Math.max(0.0001, b[0] - a[0]);
+        const f = (s - a[0]) / span;
+        const r = Math.round(a[1] + (b[1] - a[1]) * f);
+        const g = Math.round(a[2] + (b[2] - a[2]) * f);
+        const bl = Math.round(a[3] + (b[3] - a[3]) * f);
+        PALETTE[base + i] = "rgb(" + r + "," + g + "," + bl + ")";
+      }
+    }
+
+    // 0..63 — глубокая хвоя -> изумруд -> морозный край ветки
+    fillPalette(0, 64, [
+      [0.00, 6, 26, 20],
+      [0.32, 16, 78, 52],
+      [0.68, 34, 148, 88],
+      [0.90, 98, 214, 142],
+      [1.00, 198, 248, 218]
+    ]);
+    // 100..115 — ствол
+    fillPalette(100, 16, [
+      [0.0, 42, 22, 14],
+      [0.6, 102, 58, 34],
+      [1.0, 152, 98, 58]
+    ]);
+    // 200..215 — золото (звезда, шары, тёплая гирлянда)
+    fillPalette(200, 16, [
+      [0.0, 152, 82, 14],
+      [0.5, 246, 186, 54],
+      [1.0, 255, 248, 206]
+    ]);
+    // 220..235 — рубиновый
+    fillPalette(220, 16, [
+      [0.0, 92, 10, 24],
+      [0.55, 232, 46, 72],
+      [1.0, 255, 178, 192]
+    ]);
+    // 240..255 — льдистый голубой
+    fillPalette(240, 16, [
+      [0.0, 14, 52, 102],
+      [0.55, 62, 178, 248],
+      [1.0, 222, 246, 255]
+    ]);
+    // 260..275 — розово-жемчужный
+    fillPalette(260, 16, [
+      [0.0, 98, 28, 72],
+      [0.55, 238, 118, 178],
+      [1.0, 255, 228, 242]
+    ]);
+    // 280..295 — тёплый белый огонёк
+    fillPalette(280, 16, [
+      [0.0, 198, 156, 86],
+      [0.55, 255, 238, 186],
+      [1.0, 255, 255, 244]
+    ]);
+
+    const BULB_THEMES = [
+      { base: 200, glow: "255, 206, 88" },
+      { base: 220, glow: "255, 76, 98" },
+      { base: 280, glow: "255, 242, 194" },
+      { base: 240, glow: "96, 204, 255" },
+      { base: 260, glow: "255, 134, 196" }
+    ];
+
+    // === КАНВАС И БУФЕРЫ ===
+    const canvas = document.getElementById("stage");
+    const ctx = canvas.getContext("2d");
+
+    const treeCanvas = document.createElement("canvas");
+    const treeCtx = treeCanvas.getContext("2d");
+
+    const glowSmall = document.createElement("canvas");
+    const gSmallCtx = glowSmall.getContext("2d");
+    const glowWide = document.createElement("canvas");
+    const gWideCtx = glowWide.getContext("2d");
+
+    let viewW = 0, viewH = 0, dpr = 1;
+    let centerX = 0, centerY = 0, treeUnit = 0, projK = 0;
+    let cell = 7, cols = 0, rows = 0, gridX = 0, gridY = 0;
+    let zbuf = new Float32Array(0);
+    let cellPal = new Int16Array(0);
+    let cellChar = new Uint8Array(0);
+    let cellValid = new Uint8Array(0);
+
+    // Мягкое фоновое боке и снег
+    const bokeh = Array.from({ length: 20 }, (_, i) => ({
+      x: Math.random(),
+      y: Math.random(),
+      r: 10 + Math.random() * 28,
+      vx: (Math.random() - 0.5) * 0.012,
+      vy: -(0.005 + Math.random() * 0.014),
+      a: 0.035 + Math.random() * 0.075,
+      ph: Math.random() * Math.PI * 2,
+      col: i % 3 === 0 ? "255, 204, 108" : (i % 3 === 1 ? "64, 214, 138" : "136, 212, 255")
+    }));
+
+    const snow = Array.from({ length: 42 }, () => ({
+      x: Math.random(),
+      y: Math.random(),
+      r: 0.8 + Math.random() * 1.9,
+      vy: 0.028 + Math.random() * 0.055,
+      sway: 0.006 + Math.random() * 0.016,
+      ph: Math.random() * Math.PI * 2,
+      a: 0.25 + Math.random() * 0.55
+    }));
+
+    function layout() {
+      viewW = window.innerWidth;
+      viewH = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      canvas.width = Math.floor(viewW * dpr);
+      canvas.height = Math.floor(viewH * dpr);
+      canvas.style.width = viewW + "px";
+      canvas.style.height = viewH + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      treeCanvas.width = Math.floor(viewW * dpr);
+      treeCanvas.height = Math.floor(viewH * dpr);
+      treeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      glowSmall.width = Math.max(64, Math.floor(viewW / 4));
+      glowSmall.height = Math.max(64, Math.floor(viewH / 4));
+      glowWide.width = Math.max(40, Math.floor(viewW / 9));
+      glowWide.height = Math.max(40, Math.floor(viewH / 9));
+
+      const availH = Math.max(240, viewH - 36);
+      treeUnit = Math.min(availH * 0.88, viewW * 1.24, 620);
+      projK = treeUnit * 1.95;
+
+      centerX = viewW * 0.5;
+      centerY = viewH * 0.52;
+
+      cell = Math.max(6, Math.min(9, Math.floor(treeUnit / 58)));
+      const gridW = Math.min(viewW, Math.ceil(treeUnit * 0.94));
+      const gridH = Math.min(viewH, Math.ceil(treeUnit * 1.14));
+      cols = Math.max(24, Math.ceil(gridW / cell));
+      rows = Math.max(28, Math.ceil(gridH / cell));
+      gridX = Math.floor(centerX - (cols * cell) / 2);
+      gridY = Math.floor(centerY - (rows * cell) / 2);
+
+      const total = cols * rows;
+      zbuf = new Float32Array(total);
+      cellPal = new Int16Array(total);
+      cellChar = new Uint8Array(total);
+      cellValid = new Uint8Array(total);
+    }
+
+    window.addEventListener("resize", layout);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", layout);
+    }
+    layout();
+
+    // === ПРЕДВЫЧИСЛЕННАЯ ГЕОМЕТРИЯ ЁЛКИ ===
+    const TIERS = 9;
+    const Y_CENTER = 0.11;
+    const STAR_Y = 0.90;
+    const STAR_OUTER = 0.175;
+    const STAR_INNER = 0.072;
+    const STAR_THICK = 0.056;
+
+    function clamp01(x) {
+      return x < 0 ? 0 : x > 1 ? 1 : x;
+    }
+
+    function easeOutCubic(x) {
+      const c = clamp01(x);
+      return 1 - Math.pow(1 - c, 3);
+    }
+
+    function envRadiusAtY(y) {
+      const f = clamp01((y + 0.62) / 1.38);
+      return 0.68 * Math.pow(1 - f * 0.89, 0.94);
+    }
+
+    // Шарики на ветвях
+    const ORNAMENTS =
