@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>🎄</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #02080a;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #stage {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #err {
+      position: fixed;
+      left: 12px;
+      right: 12px;
+      bottom: 12px;
+      display: none;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(90, 14, 24, 0.92);
+      color: #ffdce2;
+      font: 12px/1.4 monospace;
+      white-space: pre-wrap;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+  <div id="err"></div>
+
+  <script>
+    (function () {
+      const errBox = document.getElementById("err");
+      function showError(msg) {
+        errBox.style.display = "block";
+        errBox.textContent = "JS error: " + msg;
+      }
+      window.addEventListener("error", function (e) {
+        showError(e.message || "unknown error");
+      });
+
+      // === НАСТРОЙКИ ===
+      const WORD = "ты меня не забудешь";
+      const KEEP_SPACES = false;   // true — оставлять пробелы между словами
+      const LOOP_SEC = 15.0;
+      const DISSOLVE_START = 10.6;
+
+      // Неблокирующая инициализация Telegram Mini App
+      function initTelegram() {
+        const tg = window.Telegram && window.Telegram.WebApp;
+        if (!tg) return;
+        try {
+          tg.ready();
+          tg.expand();
+          if (tg.setHeaderColor) tg.setHeaderColor("#02080a");
+          if (tg.setBackgroundColor) tg.setBackgroundColor("#02080a");
+        } catch (_) {}
+      }
+      window.__initTg = initTelegram;
+      initTelegram();
+
+      const rawChars = Array.from(KEEP_SPACES ? WORD : WORD.replace(/\s+/g, ""));
+      const WORD_CHARS = rawChars.length ? rawChars : Array.from("ёлка");
+
+      // === ПАЛИТРЫ ===
+      const PALETTE = new Array(300).fill("#ffffff");
+      function fillPalette(base, count, stops) {
+        for (let i = 0; i < count; i++) {
+          const s = count > 1 ? i / (count - 1) : 1;
+          let a = stops[0], b = stops[stops.length - 1];
+          for (let k = 0; k < stops.length - 1; k++) {
+            if (s >= stops[k][0] && s <= stops[k + 1][0]) {
+              a = stops[k];
+              b = stops[k + 1];
+              break;
+            }
+          }
+          const f = (s - a[0]) / Math.max(0.0001, b[0] - a[0]);
+          const r = Math.round(a[1] + (b[1] - a[1]) * f);
+          const g = Math.round(a[2] + (b[2] - a[2]) * f);
+          const bl = Math.round(a[3] + (b[3] - a[3]) * f);
+          PALETTE[base + i] = "rgb(" + r + "," + g + "," + bl + ")";
+        }
+      }
+
+      fillPalette(0, 64, [
+        [0.00, 6, 26, 20],
+        [0.32, 16, 82, 54],
+        [0.68, 38, 158, 94],
+        [0.90, 102, 218, 146],
+        [1.00, 204, 250, 222]
+      ]);
+      fillPalette(100, 16, [[0, 42, 22, 14], [0.6, 104, 58, 34], [1, 154, 100, 60]]);
+      fillPalette(200, 16, [[0, 156, 86, 14], [0.5, 248, 190, 56], [1, 255, 248, 208]]);
+      fillPalette(220, 16, [[0, 96, 12, 26], [0.55, 236, 48, 74], [1, 255, 182, 196]]);
+      fillPalette(240, 16, [[0, 16, 54, 106], [0.55, 66, 182, 250], [1, 224, 246, 255]]);
+      fillPalette(260, 16, [[0, 102, 30, 74], [0.55, 240, 120, 180], [1, 255, 230, 244]]);
+      fillPalette(280, 16, [[0, 200, 158, 88], [0.55, 255, 238, 188], [1, 255, 255, 246]]);
+
+      const BULB_THEMES = [
+        { base: 200, glow: "255, 206, 88" },
+        { base: 220, glow: "255, 76, 98" },
+        { base: 280, glow: "255, 242, 194" },
+        { base: 240, glow: "96, 204, 255" },
+        { base: 260, glow: "255, 134, 196" }
+      ];
+
+      // === КАНВАС И БУФЕРЫ ===
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d");
+      const treeCanvas = document.createElement("canvas");
+      const treeCtx = treeCanvas.getContext("2d");
+      const glowSmall = document.createElement("canvas");
+      const gSmallCtx = glowSmall.getContext("2d");
+      const glowWide = document.createElement("canvas");
+      const gWideCtx = glowWide.getContext("2d");
+
+      let viewW = 0, viewH = 0, dpr = 1;
+      let centerX = 0, centerY = 0, treeUnit = 0, projK = 0;
+      let cell = 7, cols = 0, rows = 0, gridX = 0, gridY = 0;
+      let zbuf = new Float32Array(0);
+      let cellPal = new Int16Array(0);
+      let cellChar = new Uint8Array(0);
+      let cellValid = new Uint8Array(0);
+
+      const bokeh = Array.from({ length: 20 }, function (_, i) {
+        return {
+          x: Math.random(),
+          y: Math.random(),
+          r: 12 + Math.random() * 28,
+          vx: (Math.random() - 0.5) * 0.012,
+          vy: -(0.005 + Math.random() * 0.014),
+          a: 0.045 + Math.random() * 0.08,
+          ph: Math.random() * Math.PI * 2,
+          col: i % 3 === 0 ? "255, 204, 108" : (i % 3 === 1 ? "64, 214, 138" : "136, 212, 255")
+        };
+      });
+
+      const snow = Array.from({ length: 42 }, function () {
+        return {
+          x: Math.random(),
+          y: Math.random(),
+          r: 0.9 + Math.random() * 2.0,
+          vy: 0.028 + Math.random() * 0.055,
+          sway: 0.006 + Math.random() * 0.016,
+          ph: Math.random() * Math.PI * 2,
+          a: 0.28 + Math.random() * 0.55
+        };
+      });
+
+      function layout() {
+        const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 360);
+        const vhRaw = (window.visualViewport && window.visualViewport.height) || window.innerHeight || document.documentElement.clientHeight || 640;
+        const vh = Math.max(1, vhRaw);
+        viewW = vw;
+        viewH = vh;
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+        canvas.width = Math.max(1, Math.floor(viewW * dpr));
+        canvas.height = Math.max(1, Math.floor(viewH * dpr));
+        canvas.style.width = viewW + "px";
+        canvas.style.height = viewH + "px";
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        treeCanvas.width = canvas.width;
+        treeCanvas.height = canvas.height;
+        treeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        glowSmall.width = Math.max(64, Math.floor(viewW / 4));
+        glowSmall.height = Math.max(64, Math.floor(viewH / 4));
+        glowWide.width = Math.max(40, Math.floor(viewW / 9));
+        glowWide.height = Math.max(40, Math.floor(viewH / 9));
+
+        const availH = Math.max(220, viewH - 32);
+        treeUnit = Math.min(availH * 0.88, viewW * 1.24, 620);
+        projK = treeUnit * 1.95;
+
+        centerX = viewW * 0.5;
+        centerY = viewH * 0.52;
+
+        cell = Math.max(6, Math.min(9, Math.floor(treeUnit / 56)));
+        const gridW = Math.min(viewW, Math.ceil(treeUnit * 0.96));
+        const gridH = Math.min(viewH, Math.ceil(treeUnit * 1.15));
+        cols = Math.max(24, Math.ceil(gridW / cell));
+        rows = Math.max(28, Math.ceil(gridH / cell));
+        gridX = Math.floor(centerX - (cols * cell) / 2);
+        gridY = Math.floor(centerY - (rows * cell) / 2);
+
+        const total = cols * rows;
+        zbuf = new Float32Array(total);
+        cellPal = new Int16Array(total);
+        cellChar = new Uint8Array(total);
+        cellValid = new Uint8Array(total);
+      }
+
+      window.addEventListener("resize", layout);
+      if (window.visualViewport) window.visualViewport.addEventListener("resize", layout);
+      layout();
+
+      // === ГЕОМЕТРИЯ ЁЛКИ ===
+      const TIERS = 9;
+      const Y_CENTER = 0.11;
+      const STAR_Y = 0.90;
+      const STAR_OUTER = 0.175;
+      const STAR_INNER = 0.072;
+      const STAR_THICK = 0.056;
+      const camDist = 3.8;
+
+      function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+      function easeOutCubic(x) { const c = clamp01(x); return 1 - Math.pow(1 - c, 3); }
+      function envRadiusAtY(y) {
+        const f = clamp01((y + 0.62) / 1.38);
+        return 0.68 * Math.pow(Math.max(0, 1 - f * 0.89), 0.94);
+      }
+
+      const ORNAMENTS = [];
+      for (let i = 0; i < 30; i++) {
+        const f = (i + 0.5) / 30;
+        const y = -0.52 + f * 1.06;
+        const ang = i * 2.399963 + 0.4;
+        const r = envRadiusAtY(y) * 0.93 + 0.015;
+        const theme = BULB_THEMES[i % 4 === 2 ? 0 : (i % BULB_THEMES.length)];
+        ORNAMENTS.push({
+          x: r * Math.cos(ang), y: y, z: r * Math.sin(ang),
+          f: f, rad: 0.044 + (i % 3) * 0.006,
+          palBase: theme.base, ph: i * 1.7
+        });
+      }
+
+      const GARLAND_PTS = [];
+      const GARLAND_SAMPLES = 210;
+      for (let i = 0; i < GARLAND_SAMPLES; i++) {
+        const f = i / (GARLAND_SAMPLES - 1);
+        const ang = f * Math.PI * 2 * 3.15;
+        const sag = Math.abs(Math.sin(ang * 2.5)) * 0.028 * (1 - f * 0.5);
+        const y = -0.56 + f * 1.18 - sag;
+        const r = envRadiusAtY(y) + 0.042;
+        const isBulb = i % 2 === 0;
+        const theme = BULB_THEMES[(i >> 1) % BULB_THEMES.length];
+        GARLAND_PTS.push({
+          x: r * Math.cos(ang), y: y, z: r * Math.sin(ang),
+          f: f, isBulb: isBulb, palBase: isBulb ? theme.base : 200,
+          glow: theme.glow, ph: i * 0.85
+        });
+      }
+
+      const STAR_VERTS = [];
+      for (let k = 0; k < 10; k++) {
+        const rad = k % 2 === 0 ? STAR_OUTER : STAR_INNER;
+        const ang = Math.PI / 2 + (k * Math.PI) / 5;
+        STAR_VERTS.push({ x: rad * Math.cos(ang), y: STAR_Y + rad * Math.sin(ang) });
+      }
+
+      const lx = -0.42, ly = 0.56, lz = 0.71;
+      const hLen = Math.hypot(lx, ly, lz + 1);
+      const hvx = lx / hLen, hvy = ly / hLen, hvz = (lz + 1) / hLen;
+
+      let cy = 1, sy = 0, cx = 1, sx = 0;
+      const MAX_GLOWS = 160;
+      const glowX = new Float32Array(MAX_GLOWS);
+      const glowY = new Float32Array(MAX_GLOWS);
+      const glowRad = new Float32Array(MAX_GLOWS);
+      const glowAlpha = new Float32Array(MAX_GLOWS);
+      const glowCol = new Array(MAX_GLOWS);
+      let glowCount = 0;
+      let starScreenX = 0, starScreenY = 0, starGlowStrength = 0;
+
+      function shadeNormal(nx, ny, nz, ao, specW, rimW, boost) {
+        const nLen = Math.hypot(nx, ny, nz) || 1;
+        nx /= nLen; ny /= nLen; nz /= nLen;
+        let rnx = nx * cy - nz * sy;
+        let rnz0 = nx * sy + nz * cy;
+        let rny = ny * cx - rnz0 * sx;
+        let rnz = ny * sx + rnz0 * cx;
+        if (rnz < 0) { rnx = -rnx; rny = -rny; rnz = -rnz; }
+        const diff = Math.max(0, rnx * lx + rny * ly + rnz * lz);
+        const spec = specW > 0 ? Math.pow(Math.max(0, rnx * hvx + rny * hvy + rnz * hvz), 14) * specW : 0;
+        const rim = rimW > 0 ? Math.pow(1 - Math.abs(rny), 2) * rimW : 0;
+        return clamp01(ao * (0.14 + 0.76 * diff + rim) + spec + boost);
+      }
+
+      function plotPoint(px, py, pz, palIdx, gColor, gRadius, gAlpha) {
+        const pyc = py - Y_CENTER;
+        const rx = px * cy - pz * sy;
+        const rz0 = px * sy + pz * cy;
+        const ry = pyc * cx - rz0 * sx;
+        const rz = pyc * sx + rz0 * cx;
+        const depth = camDist - rz;
+        if (depth <= 0.2) return;
+
+        const scale = projK / depth;
+        const sxPos = centerX + rx * scale;
+        const syPos = centerY - ry * scale;
+        const gx = Math.floor((sxPos - gridX) / cell);
+        const gy = Math.floor((syPos - gridY) / cell);
+        if (!Number.isFinite(gx) || !Number.isFinite(gy) || gx < 0 || gx >= cols || gy < 0 || gy >= rows) return;
+
+        const idx = gy * cols + gx;
+        if (depth >= zbuf[idx]) return;
+
+        zbuf[idx] = depth;
+        cellValid[idx] = 1;
+        cellPal[idx] = palIdx;
+        cellChar[idx] = (gx + gy * 4) % WORD_CHARS.length;
+
+        if (gColor && glowCount < MAX_GLOWS && gAlpha > 0.05) {
+          glowX[glowCount] = sxPos;
+          glowY[glowCount] = syPos;
+          glowRad[glowCount] = gRadius;
+          glowAlpha[glowCount] = gAlpha;
+          glowCol[glowCount] = gColor;
+          glowCount++;
+        }
+      }
+
+      function computeTreeGrid(t) {
+        zbuf.fill(Infinity);
+        cellValid.fill(0);
+        glowCount = 0;
+
+        const yaw = t * 0.56;
+        const pitch = 0.21 + 0.04 * Math.sin(t * 0.65);
+        cy = Math.cos(yaw); sy = Math.sin(yaw);
+        cx = Math.cos(pitch); sx = Math.sin(pitch);
+
+        // Внутренний конус
+        const coreGrow = easeOutCubic(t / 2.2);
+        if (coreGrow > 0.02) {
+          const yMax = -0.38 + 1.14 * coreGrow;
+          for (let hi = 0; hi < 30; hi++) {
+            const hf = hi / 29;
+            const y = -0.38 + hf * (yMax + 0.38);
+            const rad = 0.37 * Math.pow(Math.max(0, 1 - (y + 0.38) / 1.24 * 0.90), 0.92) * (0.35 + 0.65 * coreGrow);
+            const aSteps = Math.max(12, Math.round(62 * rad));
+            for (let ai = 0; ai < aSteps; ai++) {
+              const ang = (ai / aSteps) * Math.PI * 2;
+              const cA = Math.cos(ang), sA = Math.sin(ang);
+              const b = shadeNormal(cA * 0.9, 0.35, sA * 0.9, 0.24 + 0.24 * hf, 0, 0.12, 0);
+              plotPoint(rad * cA, y, rad * sA, Math.min(63, Math.floor(b * 63)));
+            }
+          }
+        }
+
+        // Ствол
+        const trunkGrow = easeOutCubic(t / 0.85);
+        if (trunkGrow > 0.05) {
+          const yTop = -0.82 + 0.42 * trunkGrow;
+          for (let yi = 0; yi < 12; yi++) {
+            const y = -0.82 + (yi / 11) * (yTop + 0.82);
+            for (let ai = 0; ai < 20; ai++) {
+              const ang = (ai / 20) * Math.PI * 2;
+              const cA = Math.cos(ang), sA = Math.sin(ang);
+              const b = shadeNormal(cA, 0.08, sA, 0.65, 0, 0.12, 0);
+              plotPoint(0.088 * cA, y, 0.088 * sA, 100 + Math.min(15, Math.floor(b * 15)));
+            }
+          }
+        }
+
+        // Ярусы хвои
+        for (let ti = 0; ti < TIERS; ti++) {
+          const frac = ti / (TIERS - 1);
+          const reveal = easeOutCubic((t - (0.12 + ti * 0.14)) / 1.4);
+          if (reveal <= 0.02) continue;
+
+          const yBase = -0.34 + 1.04 * frac;
+          const outerR = 0.68 * Math.pow(Math.max(0, 1 - frac * 0.86), 0.92) * (0.16 + 0.84 * reveal);
+          const lobes = Math.round(11 - frac * 4);
+          const phase = ti * 1.37;
+          const uSteps = Math.max(9, Math.round(25 * outerR + 6));
+          const aSteps = Math.max(28, Math.round(135 * outerR + 14));
+
+          for (let ai = 0; ai < aSteps; ai++) {
+            const ang = (ai / aSteps) * Math.PI * 2;
+            const cA = Math.cos(ang), sA = Math.sin(ang);
+            const wave = Math.sin(ang * lobes + phase);
+            const dWave = Math.cos(ang * lobes + phase);
+            const lobeShape = 0.67 + 0.33 * Math.pow(Math.max(0, 0.5 + 0.5 * wave), 1.3);
+
+            for (let ui = 0; ui < uSteps; ui++) {
+              const u = (ui + 0.4) / uSteps;
+              const r = (0.03 + 0.97 * u) * outerR * lobeShape;
+              const droop = -outerR * 0.44 * Math.pow(u, 1.38) * (0.86 + 0.14 * (0.5 + 0.5 * wave));
+              const needle = Math.sin(ang * lobes * 3 + u * 8.5 + ti) * 0.014 * u;
+              const y = yBase + droop + needle;
+
+              const slope = 0.55 * Math.pow(u, 0.45) + 0.15 * wave;
+              const nx = cA * slope - sA * dWave * 0.28 * u;
+              const nz = sA * slope + cA * dWave * 0.28 * u;
+              const ny = 0.88 - 0.18 * u;
+
+              const ao = 0.26 + 0.74 * Math.pow(u, 0.72) * (0.66 + 0.34 * frac);
+              const tipFrost = Math.pow(Math.max(0, (u - 0.72) / 0.28), 2.0) * 0.34 * (0.55 + 0.45 * (0.5 + 0.5 * wave));
+              const bright = shadeNormal(nx, ny, nz, ao, 0.06, 0.28, tipFrost);
+              plotPoint(r * cA, y, r * sA, Math.min(63, Math.floor(bright * 63)));
+            }
+          }
+        }
+
+        // Верхушка
+        const apexReveal = easeOutCubic((t - 1.45) / 1.0);
+        if (apexReveal > 0.05) {
+          const yEnd = 0.62 + 0.22 * apexReveal;
+          for (let hi = 0; hi < 12; hi++) {
+            const f = hi / 11;
+            const y = 0.62 + f * (yEnd - 0.62);
+            const rad = 0.115 * (1 - f * 0.92);
+            const aSteps = Math.max(8, Math.round(110 * rad));
+            for (let ai = 0; ai < aSteps; ai++) {
+              const ang = (ai / aSteps) * Math.PI * 2;
+              const cA = Math.cos(ang), sA = Math.sin(ang);
+              const b = shadeNormal(cA * 0.85, 0.5, sA * 0.85, 0.58 + 0.38 * f, 0, 0.30, 0.12 * f);
+              plotPoint(rad * cA, y, rad * sA, Math.min(63, Math.floor(b * 63)));
+            }
+          }
+        }
+
+        // Шарики
+        for (let i = 0; i < ORNAMENTS.length; i++) {
+          const o = ORNAMENTS[i];
+          const oReveal = easeOutCubic((t - (0.85 + o.f * 1.4)) / 0.8);
+          if (oReveal <= 0.05) continue;
+
+          const rad = o.rad * oReveal;
+          const twinkle = 0.08 * Math.sin(t * 2.8 + o.ph);
+          for (let lat = -2; lat <= 2; lat++) {
+            const phi = (lat / 2.6) * (Math.PI * 0.45);
+            const cP = Math.cos(phi), sP = Math.sin(phi);
+            const ringSteps = Math.max(4, Math.round(7 * cP));
+            for (let li = 0; li < ringSteps; li++) {
+              const th = (li / ringSteps) * Math.PI * 2;
+              const nx = cP * Math.cos(th), ny = sP, nz = cP * Math.sin(th);
+              const b = shadeNormal(nx, ny, nz, 0.85, 0.58, 0.25, twinkle);
+              plotPoint(o.x + rad * nx, o.y + rad * ny, o.z + rad * nz, o.palBase + Math.min(15, Math.floor(b * 15)));
+            }
+          }
+        }
+
+        // Гирлянда
+        for (let i = 0; i < GARLAND_PTS.length; i++) {
+          const gp = GARLAND_PTS[i];
+          const gReveal = clamp01((t - (1.15 + gp.f * 1.5)) / 0.45);
+          if (gReveal <= 0.05) continue;
+
+          const tw = 0.55 + 0.45 * Math.sin(t * 4.2 + gp.ph);
+          const intensity = gReveal * tw;
+          if (gp.isBulb) {
+            const pIdx = gp.palBase + Math.min(15, Math.floor((0.45 + 0.55 * intensity) * 15));
+            plotPoint(gp.x, gp.y, gp.z, pIdx, gp.glow, 11 + 8 * intensity, 0.52 * intensity);
+          } else {
+            plotPoint(gp.x, gp.y, gp.z, 200 + Math.min(15, Math.floor((0.35 + 0.35 * intensity) * 15)));
+          }
+        }
+
+        // Звезда
+        const starReveal = easeOutCubic((t - 1.9) / 1.0);
+        if (starReveal > 0.04) {
+          const sScale = 0.14 + 0.86 * starReveal;
+          const pulse = 0.12 + 0.12 * Math.sin(t * 3.1);
+          const sSteps = 10;
+
+          for (let side = 1; side >= -1; side -= 2) {
+            const az = side * STAR_THICK * sScale;
+            for (let k = 0; k < 10; k++) {
+              const vA = STAR_VERTS[k], vB = STAR_VERTS[(k + 1) % 10];
+              const ax = vA.x * sScale, ay = STAR_Y + (vA.y - STAR_Y) * sScale;
+              const bx = vB.x * sScale, by = STAR_Y + (vB.y - STAR_Y) * sScale;
+              const e1x = ax, e1y = ay - STAR_Y, e1z = -az;
+              const e2x = bx, e2y = by - STAR_Y, e2z = -az;
+              let nx = e1y * e2z - e1z * e2y;
+              let ny = e1z * e2x - e1x * e2z;
+              let nz = e1x * e2y - e1y * e2x;
+              if (nz * side < 0) { nx = -nx; ny = -ny; nz = -nz; }
+              const pIdx = 200 + Math.min(15, Math.floor(shadeNormal(nx, ny, nz, 0.96, 0.45, 0.25, pulse) * 15));
+
+              for (let i = 0; i <= sSteps; i++) {
+                const a = i / sSteps;
+                for (let j = 0; j <= sSteps - i; j++) {
+                  const b = j / sSteps;
+                  const c = 1 - a - b;
+                  plotPoint(a * ax + b * bx, a * ay + b * by + c * STAR_Y, c * az, pIdx);
+                }
+              }
+            }
+          }
+
+          const starPyc = STAR_Y - Y_CENTER;
+          const sRy = starPyc * cx;
+          const sDepth = camDist - starPyc * sx;
+          starScreenX = centerX;
+          starScreenY = centerY - sRy * (projK / sDepth);
+          starGlowStrength = starReveal * (0.68 + 0.24 * Math.sin(t * 2.9));
+        } else {
+          starGlowStrength = 0;
+        }
+      }
+
+      function drawTreeToCanvas(fadeIn) {
+        treeCtx.clearRect(0, 0, viewW, viewH);
+        treeCtx.font = "600 " + (cell + 1) + "px 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace";
+        treeCtx.textAlign = "center";
+        treeCtx.textBaseline = "middle";
+        treeCtx.globalAlpha = fadeIn;
+
+        const half = cell * 0.5;
+        let lastColor = "";
+        for (let gy = 0; gy < rows; gy++) {
+          const py = gridY + gy * cell + half;
+          const rowOff = gy * cols;
+          for (let gx = 0; gx < cols; gx++) {
+            const idx = rowOff + gx;
+            if (!cellValid[idx]) continue;
+            const color = PALETTE[cellPal[idx]];
+            if (color !== lastColor) {
+              treeCtx.fillStyle = color;
+              lastColor = color;
+            }
+            treeCtx.fillText(WORD_CHARS[cellChar[idx]], gridX + gx * cell + half, py);
+          }
+        }
+        treeCtx.globalAlpha = 1;
+      }
+
+      // === РАСПАД ===
+      let dissolveStarted = false;
+      let particles = [];
+
+      function spawnDissolveParticles() {
+        particles = [];
+        const half = cell * 0.5;
+        let minX = Infinity, maxX = -Infinity;
+        for (let gx = 0; gx < cols; gx++) {
+          const x = gridX + gx * cell + half;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+        }
+        const span = Math.max(1, maxX - minX);
+        for (let gy = 0; gy < rows; gy++) {
+          const py = gridY + gy * cell + half;
+          const rowOff = gy * cols;
+          for (let gx = 0; gx < cols; gx++) {
+            const idx = rowOff + gx;
+            if (!cellValid[idx]) continue;
+            const px = gridX + gx * cell + half;
+            const normX = (px - minX) / span;
+            particles.push({
+              x: px, y: py,
+              vx: 10 + Math.random() * 26,
+              vy: -(6 + Math.random() * 24),
+              ch: WORD_CHARS[cellChar[idx]],
+              color: PALETTE[cellPal[idx]],
+              life: 1.0, fadeDur: 1.7 + Math.random() * 1.15,
+              delay: (1 - normX) * 0.35 + Math.random() * 0.45,
+              phase: Math.random() * Math.PI * 2, age: 0
+            });
+          }
+        }
+      }
+
+      function updateAndDrawParticles(dt, t) {
+        treeCtx.clearRect(0, 0, viewW, viewH);
+        treeCtx.font = "600 " + (cell + 1) + "px 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace";
+        treeCtx.textAlign = "center";
+        treeCtx.textBaseline = "middle";
+        for (let i = 0; i < particles.length; i++) {
+          const p = particles[i];
+          if (p.life <= 0) continue;
+          p.age += dt;
+          if (p.age > p.delay) {
+            p.vx += (48 + (i % 7) * 5) * dt;
+            p.x += p.vx * dt;
+            p.y += (Math.sin(t * 2.8 + p.phase) * 16 + p.vy) * dt;
+            p.life -= dt / p.fadeDur;
+          }
+          if (p.life <= 0) continue;
+          treeCtx.globalAlpha = p.life;
+          treeCtx.fillStyle = p.color;
+          treeCtx.fillText(p.ch, p.x, p.y);
+        }
+        treeCtx.globalAlpha = 1;
+      }
+
+      function drawBackground(dt, pulse, elapsed) {
+        const bg = ctx.createRadialGradient(
+          centerX, centerY - treeUnit * 0.04, Math.max(1, treeUnit * 0.05),
+          centerX, centerY, Math.max(2, Math.max(viewW, viewH) * 0.80)
+        );
+        bg.addColorStop(0, "rgba(16, 56, 44, " + (0.88 + pulse * 0.12).toFixed(3) + ")");
+        bg.addColorStop(0.45, "#051418");
+        bg.addColorStop(1, "#02080a");
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, viewW, viewH);
+
+        for (let i = 0; i < bokeh.length; i++) {
+          const b = bokeh[i];
+          b.x += b.vx * dt;
+          b.y += b.vy * dt;
+          if (b.y < -0.1) b.y = 1.1;
+          if (b.x < -0.1) b.x = 1.1;
+          if (b.x > 1.1) b.x = -0.1;
+          const bx = b.x * viewW, by = b.y * viewH;
+          const alpha = b.a * (0.7 + 0.3 * Math.sin(elapsed * 1.2 + b.ph));
+          const g = ctx.createRadialGradient(bx, by, 0, bx, by, b.r);
+          g.addColorStop(0, "rgba(" + b.col + ", " + alpha.toFixed(3) + ")");
+          g.addColorStop(1, "rgba(" + b.col + ", 0)");
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(bx, by, b.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        for (let i = 0; i < snow.length; i++) {
+          const s = snow[i];
+          s.y += s.vy * dt;
+          s.x += Math.sin(elapsed * 0.85 + s.ph) * s.sway * dt;
+          if (s.y > 1.04) { s.y = -0.04; s.x = Math.random(); }
+          const alpha = s.a * (0.65 + 0.35 * Math.sin(elapsed * 1.8 + s.ph));
+          ctx.fillStyle = "rgba(226, 246, 255, " + alpha.toFixed(3) + ")";
+          ctx.beginPath();
+          ctx.arc(s.x * viewW, s.y * viewH, s.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      function drawLightHalos(fadeMul) {
+        if (fadeMul <= 0.01) return;
+        ctx.save();
+        ctx.globalCompositeOperation = "screen";
+
+        if (starGlowStrength > 0.02) {
+          const sr = Math.max(10, treeUnit * 0.24);
+          const sa = starGlowStrength * fadeMul * 0.58;
+          const sg = ctx.createRadialGradient(starScreenX, starScreenY, 0, starScreenX, starScreenY, sr);
+          sg.addColorStop(0, "rgba(255, 246, 198, " + sa.toFixed(3) + ")");
+          sg.addColorStop(0.35, "rgba(255, 196, 68, " + (sa * 0.45).toFixed(3) + ")");
+          sg.addColorStop(1, "rgba(255, 150, 20, 0)");
+          ctx.fillStyle = sg;
+          ctx.beginPath();
+          ctx.arc(starScreenX, starScreenY, sr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        for (let i = 0; i < glowCount; i++) {
+          const a = glowAlpha[i] * fadeMul;
+          if (a <= 0.02) continue;
+          const g = ctx.createRadialGradient(glowX[i], glowY[i], 0, glowX[i], glowY[i], glowRad[i]);
+          g.addColorStop(0, "rgba(" + glowCol[i] + ", " + a.toFixed(3) + ")");
+          g.addColorStop(1, "rgba(" + glowCol[i] + ", 0)");
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(glowX[i], glowY[i], glowRad[i], 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // === ГЛАВНЫЙ ЦИКЛ ===
+      let lastNow = performance.now();
+      let elapsed = 0.6;
+
+      function tick(now) {
+        try {
+          const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
+          lastNow = now;
+          elapsed += dt;
+
+          const t = elapsed % LOOP_SEC;
+          const pulse = t < DISSOLVE_START
+            ? clamp01((t - 0.5) / 2.8)
+            : Math.max(0, 1 - (t - DISSOLVE_START) / 2.5);
+
+          drawBackground(dt, pulse, elapsed);
+
+          let haloFade = 1;
+          if (t < DISSOLVE_START) {
+            if (dissolveStarted) {
+              dissolveStarted = false;
+              particles = [];
+            }
+            computeTreeGrid(t);
+            drawTreeToCanvas(clamp01(t / 0.55));
+          } else {
+            if (!dissolveStarted) {
+              dissolveStarted = true;
+              spawnDissolveParticles();
+            }
+            haloFade = Math.max(0, 1 - (t - DISSOLVE_START) / 0.45);
+            updateAndDrawParticles(dt, t);
+          }
+
+          gSmallCtx.clearRect(0, 0, glowSmall.width, glowSmall.height);
+          gSmallCtx.drawImage(treeCanvas, 0, 0, glowSmall.width, glowSmall.height);
+          gWideCtx.clearRect(0, 0, glowWide.width, glowWide.height);
+          gWideCtx.drawImage(treeCanvas, 0, 0, glowWide.width, glowWide.height);
+
+          ctx.save();
+          ctx.globalCompositeOperation = "screen";
+          ctx.globalAlpha = 0.52;
+          ctx.drawImage(glowWide, 0, 0, viewW, viewH);
+          ctx.globalAlpha = 0.42;
+          ctx.drawImage(glowSmall, 0, 0, viewW, viewH);
+          ctx.restore();
+
+          ctx.drawImage(treeCanvas, 0, 0, viewW, viewH);
+          drawLightHalos(haloFade);
+        } catch (err) {
+          showError(err && err.message ? err.message : String(err));
+          return;
+        }
+        requestAnimationFrame(tick);
+      }
+
+      requestAnimationFrame(tick);
+    })();
+  </script>
+  <script async src="https://telegram.org/js/telegram-web-app.js" onload="window.__initTg && window.__initTg()"></script>
+</body>
+</html>
